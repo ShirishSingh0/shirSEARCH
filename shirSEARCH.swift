@@ -39,7 +39,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         if let button = statusItem.button {
-            button.title = "★ shirSEARCH"
+            button.title = "★"
             button.toolTip = "shirSEARCH (Ready: Cmd+Ctrl+Opt or F9)"
         }
 
@@ -92,7 +92,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func resetStatus() {
-        updateStatus("★ shirSEARCH", toolTip: "shirSEARCH (Ready: Cmd+Ctrl+Opt or F9)")
+        updateStatus("★", toolTip: "shirSEARCH (Ready: Cmd+Ctrl+Opt or F9)")
     }
 
     @objc func menuTriggerScan() {
@@ -472,11 +472,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         default:  badge = "★ [\(solvedLetter)]"
         }
 
-        let summary = explanation.replacingOccurrences(of: "\n", with: " ")
-        let menuTitle = "\(badge)  \(summary.prefix(30))"
-        let tooltipText = "Option: \(solvedLetter)\n\(responseText)"
+        let tooltipText = "Option: \(solvedLetter)\n\(explanation)"
 
-        updateStatus(menuTitle, toolTip: tooltipText)
+        updateStatus(badge, toolTip: tooltipText)
     }
 
     // MARK: - Logging
