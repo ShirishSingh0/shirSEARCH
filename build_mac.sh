@@ -60,11 +60,6 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
 </plist>
 EOF
 
-# Copy local apikey.txt if present
-if [ -f "$DIR/apikey.txt" ]; then
-    cp "$DIR/apikey.txt" "$DIR/apikey.txt"
-fi
-
 # Ad-hoc code sign for macOS Gatekeeper
 if command -v codesign &> /dev/null; then
     codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true

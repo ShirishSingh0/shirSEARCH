@@ -353,17 +353,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func captureScreenAsBase64() -> String? {
-        // Strategy 1: CoreGraphics direct in-memory capture of main display
-        let displayID = CGMainDisplayID()
-        if let cgImage = CGDisplayCreateImage(displayID) {
-            let bitmapRep = NSBitmapImageRep(cgImage: cgImage)
-            if let jpegData = bitmapRep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]),
-               jpegData.count > 1000 {
-                return jpegData.base64EncodedString()
-            }
-        }
-
-        // Strategy 2: Native screencapture CLI fallback
         let tempFile = NSTemporaryDirectory() + "shirsearch_capture.jpg"
         try? FileManager.default.removeItem(atPath: tempFile)
 
