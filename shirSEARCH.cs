@@ -22,7 +22,15 @@ namespace shirSEARCH
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainWindow());
+                bool openSettingsOnLaunch = false;
+                if (args != null)
+                {
+                    foreach (string a in args)
+                    {
+                        if (a == "--settings") openSettingsOnLaunch = true;
+                    }
+                }
+                Application.Run(new MainWindow(openSettingsOnLaunch));
             }
             catch (Exception ex)
             {
@@ -95,6 +103,9 @@ namespace shirSEARCH
         private string selectedProvider = "Auto-Detect";
         private string customModel = "";
         private string customBaseUrl = "";
+        private string lastAnswer = "?";
+        private string lastReason = "";
+        private string lastScanTime = "";
 
         // Global Key Polling Thread
         private Thread pollerThread;
@@ -105,7 +116,9 @@ namespace shirSEARCH
         // UI / Tray
         private NotifyIcon trayIcon;
 
-        public MainWindow()
+        public MainWindow() : this(false) { }
+
+        public MainWindow(bool openSettingsOnLaunch)
         {
             SetProcessDPIAware();
             LoadConfig();
@@ -113,6 +126,13 @@ namespace shirSEARCH
             SetupTray();
             StartGlobalKeyPoller();
             LogToFile("shirSEARCH started in Stealth Taskbar Mode. Provider=" + ResolveProvider());
+            if (openSettingsOnLaunch)
+            {
+                this.Shown += delegate
+                {
+                    this.BeginInvoke(new Action(ShowSettingsDialog));
+                };
+            }
         }
 
         // --- Provider Helpers ---
@@ -264,193 +284,26 @@ namespace shirSEARCH
 
         private void ShowSettingsDialog()
         {
-            using (Form prompt = new Form())
+            ControlCenterConfig cfg = new ControlCenterConfig()
             {
-                prompt.Width = 500;
-                prompt.Height = 350;
-                prompt.FormBorderStyle = FormBorderStyle.FixedDialog;
-                prompt.Text = "shirSEARCH - Settings & API Key";
-                prompt.StartPosition = FormStartPosition.CenterScreen;
-                prompt.BackColor = Color.FromArgb(11, 19, 43);
-                prompt.ForeColor = Color.White;
-                prompt.MaximizeBox = false;
-                prompt.MinimizeBox = false;
+                ApiKey = currentApiKey,
+                Provider = selectedProvider,
+                Model = customModel,
+                BaseUrl = customBaseUrl,
+                LastAnswer = lastAnswer,
+                LastReason = lastReason,
+                LastScanTime = lastScanTime
+            };
 
-                Label headerLabel = new Label()
+            ControlCenterLauncher.Show(
+                cfg,
+                delegate(ControlCenterConfig updated)
                 {
-                    Left = 20,
-                    Top = 14,
-                    Width = 445,
-                    Height = 22,
-                    Text = "Multi-Provider AI Setup (Gemini, OpenAI, Claude, OpenRouter, Groq, Custom)",
-                    ForeColor = Color.FromArgb(45, 212, 191),
-                    Font = new Font("Segoe UI", 9f, FontStyle.Bold)
-                };
-
-                Label provLabel = new Label()
-                {
-                    Left = 20,
-                    Top = 48,
-                    Width = 105,
-                    Text = "Provider:",
-                    ForeColor = Color.LightGray,
-                    Font = new Font("Segoe UI", 9f)
-                };
-                ComboBox provCombo = new ComboBox()
-                {
-                    Left = 130,
-                    Top = 45,
-                    Width = 330,
-                    DropDownStyle = ComboBoxStyle.DropDownList,
-                    BackColor = Color.FromArgb(23, 37, 84),
-                    ForeColor = Color.White,
-                    Font = new Font("Segoe UI", 9.5f)
-                };
-                provCombo.Items.AddRange(PROVIDERS);
-                int idx = Array.IndexOf(PROVIDERS, selectedProvider);
-                provCombo.SelectedIndex = idx >= 0 ? idx : 0;
-
-                Label keyLabel = new Label()
-                {
-                    Left = 20,
-                    Top = 90,
-                    Width = 105,
-                    Text = "API Key:",
-                    ForeColor = Color.LightGray,
-                    Font = new Font("Segoe UI", 9f)
-                };
-                TextBox keyBox = new TextBox()
-                {
-                    Left = 130,
-                    Top = 87,
-                    Width = 330,
-                    Text = currentApiKey,
-                    BackColor = Color.FromArgb(23, 37, 84),
-                    ForeColor = Color.White,
-                    BorderStyle = BorderStyle.FixedSingle,
-                    Font = new Font("Segoe UI", 9.5f)
-                };
-
-                Label modelLabel = new Label()
-                {
-                    Left = 20,
-                    Top = 132,
-                    Width = 105,
-                    Text = "Model (opt.):",
-                    ForeColor = Color.LightGray,
-                    Font = new Font("Segoe UI", 9f)
-                };
-                TextBox modelBox = new TextBox()
-                {
-                    Left = 130,
-                    Top = 129,
-                    Width = 330,
-                    Text = customModel,
-                    BackColor = Color.FromArgb(23, 37, 84),
-                    ForeColor = Color.White,
-                    BorderStyle = BorderStyle.FixedSingle,
-                    Font = new Font("Segoe UI", 9.5f)
-                };
-
-                Label urlLabel = new Label()
-                {
-                    Left = 20,
-                    Top = 174,
-                    Width = 105,
-                    Text = "Endpoint (opt.):",
-                    ForeColor = Color.LightGray,
-                    Font = new Font("Segoe UI", 9f)
-                };
-                TextBox urlBox = new TextBox()
-                {
-                    Left = 130,
-                    Top = 171,
-                    Width = 330,
-                    Text = customBaseUrl,
-                    BackColor = Color.FromArgb(23, 37, 84),
-                    ForeColor = Color.White,
-                    BorderStyle = BorderStyle.FixedSingle,
-                    Font = new Font("Segoe UI", 9.5f)
-                };
-
-                Label hintLabel = new Label()
-                {
-                    Left = 20,
-                    Top = 212,
-                    Width = 445,
-                    Height = 36,
-                    ForeColor = Color.FromArgb(148, 163, 184),
-                    Font = new Font("Segoe UI", 8.2f),
-                    Text = "Leave Model/Endpoint blank for defaults.\n" +
-                           "Active: " + ResolveProvider() + "  |  Model: " + GetResolvedModel(ResolveProvider())
-                };
-
-                Button saveBtn = new Button()
-                {
-                    Text = "Save Settings",
-                    Left = 245,
-                    Width = 110,
-                    Height = 32,
-                    Top = 262,
-                    DialogResult = DialogResult.OK,
-                    BackColor = Color.FromArgb(16, 185, 129),
-                    ForeColor = Color.White,
-                    FlatStyle = FlatStyle.Flat,
-                    Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                    Cursor = Cursors.Hand
-                };
-                saveBtn.FlatAppearance.BorderSize = 0;
-
-                Button cancelBtn = new Button()
-                {
-                    Text = "Cancel",
-                    Left = 365,
-                    Width = 95,
-                    Height = 32,
-                    Top = 262,
-                    DialogResult = DialogResult.Cancel,
-                    BackColor = Color.FromArgb(31, 41, 55),
-                    ForeColor = Color.White,
-                    FlatStyle = FlatStyle.Flat,
-                    Font = new Font("Segoe UI", 9f),
-                    Cursor = Cursors.Hand
-                };
-                cancelBtn.FlatAppearance.BorderSize = 0;
-
-                provCombo.SelectedIndexChanged += delegate
-                {
-                    string chosen = provCombo.SelectedItem.ToString();
-                    string active = chosen == "Auto-Detect" ? DetectProviderFromKey(keyBox.Text) : chosen;
-                    hintLabel.Text = "Leave Model/Endpoint blank for defaults.\n" +
-                                     "Default model: " + GetDefaultModel(active) + "  |  URL: " + GetDefaultBaseUrl(active);
-                };
-
-                saveBtn.Click += delegate { prompt.Close(); };
-                cancelBtn.Click += delegate { prompt.Close(); };
-
-                prompt.Controls.Add(headerLabel);
-                prompt.Controls.Add(provLabel);
-                prompt.Controls.Add(provCombo);
-                prompt.Controls.Add(keyLabel);
-                prompt.Controls.Add(keyBox);
-                prompt.Controls.Add(modelLabel);
-                prompt.Controls.Add(modelBox);
-                prompt.Controls.Add(urlLabel);
-                prompt.Controls.Add(urlBox);
-                prompt.Controls.Add(hintLabel);
-                prompt.Controls.Add(saveBtn);
-                prompt.Controls.Add(cancelBtn);
-                prompt.AcceptButton = saveBtn;
-                prompt.CancelButton = cancelBtn;
-
-                if (prompt.ShowDialog() == DialogResult.OK)
-                {
-                    currentApiKey = keyBox.Text.Trim();
-                    selectedProvider = provCombo.SelectedItem != null ? provCombo.SelectedItem.ToString() : "Auto-Detect";
-                    customModel = modelBox.Text.Trim();
-                    customBaseUrl = urlBox.Text.Trim();
+                    currentApiKey = updated.ApiKey ?? "";
+                    selectedProvider = string.IsNullOrEmpty(updated.Provider) ? "Auto-Detect" : updated.Provider;
+                    customModel = updated.Model ?? "";
+                    customBaseUrl = updated.BaseUrl ?? "";
                     SaveConfig();
-
                     string active = ResolveProvider();
                     this.Text = "★ shirSEARCH [" + active + "]";
                     if (trayIcon != null)
@@ -459,8 +312,20 @@ namespace shirSEARCH
                         trayIcon.BalloonTipText = "Saved! Active: " + active + " (" + GetResolvedModel(active) + ")";
                         trayIcon.ShowBalloonTip(3000);
                     }
-                }
-            }
+                },
+                delegate
+                {
+                    this.BeginInvoke(new Action(TriggerScanAndSolveSilently));
+                },
+                delegate
+                {
+                    lastAnswer = "?";
+                    lastReason = "";
+                    this.Text = "★ shirSEARCH [Ready: Ctrl+Win+Alt]";
+                    UpdateBadgeIcon("?");
+                },
+                AppDomain.CurrentDomain.BaseDirectory
+            );
         }
 
         private void InitializeStealthTaskbarForm()
@@ -787,7 +652,10 @@ namespace shirSEARCH
             // 2. Update Taskbar & Tray Badge Icon
             UpdateBadgeIcon(letter);
 
-            // 3. Update Tray Tooltip
+            // 3. Update state for Control Center + Tray Tooltip
+            lastAnswer = letter;
+            lastReason = cleanReason;
+            lastScanTime = DateTime.Now.ToString("HH:mm:ss");
             if (trayIcon != null)
             {
                 trayIcon.Text = "shirSEARCH: [" + letter + "] - " + cleanReason;
