@@ -520,11 +520,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
 
             guard let base64Data = self.captureScreenAsBase64() else {
-                self.logToFile("Failed to capture screen. Screen Recording permission missing.")
-                self.updateStatusText("✗", toolTip: "Screen capture failed. Check Screen Recording permissions.")
+                self.logToFile("Failed to capture screen. Check Screen Recording permission for shirSEARCH.app.")
+                self.updateStatusText("✗", toolTip: "Capture failed. Click menu -> Fix Screen Recording Permission...")
                 self.isProcessing = false
                 DispatchQueue.main.async {
-                    self.showScreenRecordingPermissionAlert()
+                    self.statusLabel?.stringValue = "Capture failed — check Screen Recording permission."
+                    self.statusLabel?.textColor = .systemRed
                 }
                 return
             }
@@ -593,6 +594,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         process.launch()
         process.waitUntilExit()
 
+        let status = process.terminationStatus
         if FileManager.default.fileExists(atPath: tempFile),
            let fileData = try? Data(contentsOf: URL(fileURLWithPath: tempFile)),
            fileData.count > 1000 {
@@ -600,6 +602,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return fileData.base64EncodedString()
         }
 
+        let size = (try? FileManager.default.attributesOfItem(atPath: tempFile)[.size] as? Int) ?? 0
+        logToFile("screencapture exited with status=\(status), size=\(size)")
         return nil
     }
 
