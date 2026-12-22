@@ -3,30 +3,107 @@ import Foundation
 import CoreGraphics
 
 // ============================================================================
-// shirSEARCH for macOS ⚡
-// Pure Stealth Whole-Screen AI Question Solver & Menu Bar HUD
+// shirSEARCH for macOS
+// Stealth Whole-Screen AI Question Solver & Menu Bar HUD
+// Supports: Gemini, OpenAI, Anthropic Claude, OpenRouter, Groq, Custom
 // ============================================================================
+
+enum AIProvider: String, CaseIterable {
+    case auto = "Auto-Detect"
+    case gemini = "Google Gemini"
+    case openai = "OpenAI"
+    case anthropic = "Anthropic Claude"
+    case openrouter = "OpenRouter"
+    case groq = "Groq"
+    case custom = "Custom (OpenAI-Compatible)"
+
+    var defaultModel: String {
+        switch self {
+        case .auto:       return ""
+        case .gemini:     return "gemini-2.5-flash-lite"
+        case .openai:     return "gpt-4o-mini"
+        case .anthropic:  return "claude-sonnet-4-20250514"
+        case .openrouter: return "google/gemini-2.5-flash"
+        case .groq:       return "meta-llama/llama-4-scout-17b-16e-instruct"
+        case .custom:     return "gpt-4o-mini"
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .auto:       return ""
+        case .gemini:     return "https://generativelanguage.googleapis.com/v1beta"
+        case .openai:     return "https://api.openai.com/v1/chat/completions"
+        case .anthropic:  return "https://api.anthropic.com/v1/messages"
+        case .openrouter: return "https://openrouter.ai/api/v1/chat/completions"
+        case .groq:       return "https://api.groq.com/openai/v1/chat/completions"
+        case .custom:     return "http://localhost:11434/v1/chat/completions"
+        }
+    }
+
+    static func detect(from key: String) -> AIProvider {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("AIza") { return .gemini }
+        if trimmed.hasPrefix("sk-ant-") { return .anthropic }
+        if trimmed.hasPrefix("sk-or-") { return .openrouter }
+        if trimmed.hasPrefix("gsk_") { return .groq }
+        if trimmed.hasPrefix("sk-") { return .openai }
+        return .openai
+    }
+}
+
+struct AppConfig: Codable {
+    var apiKey: String
+    var provider: String
+    var model: String
+    var baseURL: String
+}
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
+    var settingsWindow: NSWindow?
+
+    var apiKeyField: NSTextField?
+    var providerPopup: NSPopUpButton?
+    var modelField: NSTextField?
+    var baseURLField: NSTextField?
+    var statusLabel: NSTextField?
+
     var currentApiKey: String = ""
+    var selectedProvider: AIProvider = .auto
+    var customModel: String = ""
+    var customBaseURL: String = ""
+
     var isProcessing: Bool = false
     var pollerThread: Thread?
     var isPollerRunning: Bool = true
     var lastTriggerTime: TimeInterval = 0
 
-    let defaultModel = "gemini-2.5-flash-lite"
     let launchAgentIdentifier = "com.shirish.shirsearch"
+    let systemPrompt = "Analyze this screen capture immediately. Find the main multiple-choice or true/false question. Answer with ONLY a single line in this exact format: [ANSWER: X] Reasoning. Where X is A, B, C, or D (or True/False). Keep explanation strictly under 15 words. Be accurate and fast."
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Run as stealth accessory app (no Dock icon, Menu Bar only)
         NSApp.setActivationPolicy(.accessory)
 
-        loadApiKey()
+        loadConfig()
         setupStatusBar()
         checkScreenRecordingPermission(promptIfNeeded: false)
         startKeyPoller()
-        logToFile("shirSEARCH macOS started in Stealth Menu Bar Mode. Ready for triggers.")
+        logToFile("shirSEARCH macOS started. Provider=\(resolvedProvider().rawValue), keySet=\(!currentApiKey.isEmpty)")
+
+        // Show Settings window automatically on first run when no API key is configured
+        // so opening shirSEARCH from Apps/Finder always gives immediate visible feedback.
+        if currentApiKey.isEmpty {
+            DispatchQueue.main.async {
+                self.showSettingsWindow()
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Double-clicking shirSEARCH.app in Finder/Apps while running opens Settings.
+        showSettingsWindow()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -34,32 +111,76 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pollerThread?.cancel()
     }
 
+    // MARK: - Provider Resolution
+    func resolvedProvider() -> AIProvider {
+        if selectedProvider == .auto {
+            return AIProvider.detect(from: currentApiKey)
+        }
+        return selectedProvider
+    }
+
+    func resolvedModel(for provider: AIProvider) -> String {
+        let trimmed = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? provider.defaultModel : trimmed
+    }
+
+    func resolvedBaseURL(for provider: AIProvider) -> String {
+        let trimmed = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? provider.defaultBaseURL : trimmed
+    }
+
     // MARK: - Menu Bar Setup
     func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.isVisible = true
+        statusItem.autosaveName = "shirSEARCHStatusItem"
 
-        if let button = statusItem.button {
-            button.title = "★"
-            button.toolTip = "shirSEARCH (Ready: Cmd+Ctrl+Opt or F9)"
-        }
-
+        setIdleStatusIcon()
         rebuildMenu()
+        logToFile("StatusBar item initialized. isVisible=\(statusItem.isVisible)")
+    }
+
+    func setIdleStatusIcon() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let button = self.statusItem?.button else { return }
+            if #available(macOS 11.0, *),
+               let img = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "shirSEARCH") {
+                img.isTemplate = true
+                button.image = img
+                button.title = ""
+            } else {
+                button.image = nil
+                button.title = "★"
+            }
+            button.toolTip = "shirSEARCH (\(self.resolvedProvider().rawValue) • Ready: Cmd+Ctrl+Opt or F9)"
+        }
+    }
+
+    func updateStatusText(_ title: String, toolTip: String = "") {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let button = self.statusItem?.button else { return }
+            button.image = nil
+            button.title = title
+            if !toolTip.isEmpty {
+                button.toolTip = toolTip
+            }
+        }
     }
 
     func rebuildMenu() {
         let menu = NSMenu()
 
-        let scanItem = NSMenuItem(title: "⚡ Scan Whole Screen (Cmd+Ctrl+Opt / F9)", action: #selector(menuTriggerScan), keyEquivalent: "")
+        let scanItem = NSMenuItem(title: "Scan Whole Screen (Cmd+Ctrl+Opt / F9)", action: #selector(menuTriggerScan), keyEquivalent: "")
         scanItem.target = self
         menu.addItem(scanItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let keyItem = NSMenuItem(title: "🔑 Set Gemini API Key...", action: #selector(showApiKeyDialog), keyEquivalent: "")
-        keyItem.target = self
-        menu.addItem(keyItem)
+        let settingsItem = NSMenuItem(title: "Settings & API Key...", action: #selector(showSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
-        let permItem = NSMenuItem(title: "🛡️ Fix Screen Recording Permission...", action: #selector(showScreenRecordingPermissionAlert), keyEquivalent: "")
+        let permItem = NSMenuItem(title: "Fix Screen Recording Permission...", action: #selector(showScreenRecordingPermissionAlert), keyEquivalent: "")
         permItem.target = self
         menu.addItem(permItem)
 
@@ -68,7 +189,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         loginItem.state = isLaunchAtLoginEnabled() ? .on : .off
         menu.addItem(loginItem)
 
-        let resetItem = NSMenuItem(title: "🔄 Reset Status", action: #selector(resetStatus), keyEquivalent: "")
+        let resetItem = NSMenuItem(title: "Reset Icon", action: #selector(resetStatus), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
 
@@ -81,18 +202,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    func updateStatus(_ title: String, toolTip: String = "") {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let button = self.statusItem.button else { return }
-            button.title = title
-            if !toolTip.isEmpty {
-                button.toolTip = toolTip
-            }
-        }
-    }
-
     @objc func resetStatus() {
-        updateStatus("★", toolTip: "shirSEARCH (Ready: Cmd+Ctrl+Opt or F9)")
+        setIdleStatusIcon()
     }
 
     @objc func menuTriggerScan() {
@@ -103,83 +214,207 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    // MARK: - API Key Management
+    // MARK: - Config Persistence (JSON + legacy apikey.txt fallback)
     func getAppDirectory() -> URL {
         return Bundle.main.bundleURL.deletingLastPathComponent()
     }
 
-    func getLocalKeyFileURL() -> URL {
-        return getAppDirectory().appendingPathComponent("apikey.txt")
+    func getUserFolderURL() -> URL {
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".shirsearch")
     }
 
-    func getUserKeyFileURL() -> URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".shirsearch/apikey.txt")
+    func getConfigFileURL() -> URL {
+        return getUserFolderURL().appendingPathComponent("config.json")
     }
 
-    func loadApiKey() {
-        // 1. Check current directory apikey.txt
-        let localURL = getLocalKeyFileURL()
-        if let key = try? String(contentsOf: localURL, encoding: .utf8) {
-            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                currentApiKey = trimmed
-                logToFile("Loaded API key from local apikey.txt")
+    func loadConfig() {
+        let configURL = getConfigFileURL()
+        if let data = try? Data(contentsOf: configURL),
+           let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) {
+            currentApiKey = cfg.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            selectedProvider = AIProvider(rawValue: cfg.provider) ?? .auto
+            customModel = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            customBaseURL = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !currentApiKey.isEmpty {
                 return
             }
         }
 
-        // 2. Check ~/.shirsearch/apikey.txt
-        let userURL = getUserKeyFileURL()
-        if let key = try? String(contentsOf: userURL, encoding: .utf8) {
-            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                currentApiKey = trimmed
-                logToFile("Loaded API key from ~/.shirsearch/apikey.txt")
-                return
+        // Fallback to legacy apikey.txt
+        let legacyPaths = [
+            getAppDirectory().appendingPathComponent("apikey.txt"),
+            getUserFolderURL().appendingPathComponent("apikey.txt")
+        ]
+        for url in legacyPaths {
+            if let key = try? String(contentsOf: url, encoding: .utf8) {
+                let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    currentApiKey = trimmed
+                    selectedProvider = .auto
+                    return
+                }
             }
         }
-
-        currentApiKey = ""
     }
 
-    func saveApiKey(_ key: String) {
-        currentApiKey = key
+    func saveConfig() {
+        let folder = getUserFolderURL()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: nil)
 
-        // Save to ~/.shirsearch/apikey.txt
-        let userFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".shirsearch")
-        try? FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: true, attributes: nil)
-        let userURL = userFolder.appendingPathComponent("apikey.txt")
-        try? key.write(to: userURL, atomically: true, encoding: .utf8)
+        let cfg = AppConfig(
+            apiKey: currentApiKey,
+            provider: selectedProvider.rawValue,
+            model: customModel,
+            baseURL: customBaseURL
+        )
 
-        // Also save to current directory if writable
-        let localURL = getLocalKeyFileURL()
-        try? key.write(to: localURL, atomically: true, encoding: .utf8)
+        if let data = try? JSONEncoder().encode(cfg) {
+            try? data.write(to: getConfigFileURL(), options: .atomic)
+        }
 
-        logToFile("Saved API key successfully.")
+        // Keep legacy apikey.txt synced if key exists
+        if !currentApiKey.isEmpty {
+            let legacyURL = folder.appendingPathComponent("apikey.txt")
+            try? currentApiKey.write(to: legacyURL, atomically: true, encoding: .utf8)
+        }
+
+        logToFile("Config saved. Provider=\(resolvedProvider().rawValue), model=\(resolvedModel(for: resolvedProvider()))")
     }
 
-    @objc func showApiKeyDialog() {
-        let alert = NSAlert()
-        alert.messageText = "shirSEARCH - Set Gemini API Key"
-        alert.informativeText = "Enter your Google Gemini API Key (starts with AIzaSy...):"
-        alert.addButton(withTitle: "Save Key")
-        alert.addButton(withTitle: "Cancel")
+    // MARK: - Settings Window (Always visible when opened from Apps/Finder)
+    @objc func showSettingsWindow() {
+        if let win = settingsWindow {
+            refreshSettingsFields()
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+            return
+        }
 
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
-        input.stringValue = currentApiKey
-        input.placeholderString = "AIzaSy..."
-        alert.accessoryView = input
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 340),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "shirSEARCH Settings"
+        win.center()
+        win.isReleasedWhenClosed = false
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 340))
+        win.contentView = content
+
+        func makeLabel(_ text: String, x: CGFloat, y: CGFloat, w: CGFloat, bold: Bool = false) -> NSTextField {
+            let lbl = NSTextField(labelWithString: text)
+            lbl.frame = NSRect(x: x, y: y, width: w, height: 20)
+            lbl.font = bold ? NSFont.boldSystemFont(ofSize: 13) : NSFont.systemFont(ofSize: 12)
+            return lbl
+        }
+
+        content.addSubview(makeLabel("shirSEARCH — Multi-Provider AI Setup", x: 24, y: 300, w: 430, bold: true))
+        let hint = makeLabel("Shortcuts: Cmd+Ctrl+Opt  •  Cmd+Opt+S  •  F9  (stealth Menu Bar HUD)", x: 24, y: 278, w: 430)
+        hint.textColor = .secondaryLabelColor
+        hint.font = NSFont.systemFont(ofSize: 11)
+        content.addSubview(hint)
+
+        // Provider picker
+        content.addSubview(makeLabel("Provider:", x: 24, y: 240, w: 100))
+        let popup = NSPopUpButton(frame: NSRect(x: 130, y: 236, width: 326, height: 26), pullsDown: false)
+        for p in AIProvider.allCases {
+            popup.addItem(withTitle: p.rawValue)
+        }
+        popup.target = self
+        popup.action = #selector(providerChanged(_:))
+        content.addSubview(popup)
+        providerPopup = popup
+
+        // API Key
+        content.addSubview(makeLabel("API Key:", x: 24, y: 198, w: 100))
+        let keyField = NSTextField(frame: NSRect(x: 130, y: 195, width: 326, height: 24))
+        keyField.placeholderString = "Paste any key: AIza..., sk-..., sk-ant-..., sk-or-..., gsk_..."
+        content.addSubview(keyField)
+        apiKeyField = keyField
+
+        // Model (optional override)
+        content.addSubview(makeLabel("Model (opt.):", x: 24, y: 158, w: 100))
+        let mField = NSTextField(frame: NSRect(x: 130, y: 155, width: 326, height: 24))
+        mField.placeholderString = "Leave blank for provider default"
+        content.addSubview(mField)
+        modelField = mField
+
+        // Base URL (optional override for custom/local endpoints)
+        content.addSubview(makeLabel("Endpoint (opt.):", x: 24, y: 118, w: 105))
+        let uField = NSTextField(frame: NSRect(x: 130, y: 115, width: 326, height: 24))
+        uField.placeholderString = "Only needed for Custom (OpenAI-compatible)"
+        content.addSubview(uField)
+        baseURLField = uField
+
+        // Status label
+        let sLbl = makeLabel("", x: 24, y: 78, w: 432)
+        sLbl.font = NSFont.systemFont(ofSize: 11)
+        sLbl.textColor = .secondaryLabelColor
+        content.addSubview(sLbl)
+        statusLabel = sLbl
+
+        // Buttons
+        let permBtn = NSButton(title: "Screen Permission", target: self, action: #selector(showScreenRecordingPermissionAlert))
+        permBtn.frame = NSRect(x: 20, y: 26, width: 145, height: 32)
+        permBtn.bezelStyle = .rounded
+        content.addSubview(permBtn)
+
+        let testBtn = NSButton(title: "Test Scan", target: self, action: #selector(menuTriggerScan))
+        testBtn.frame = NSRect(x: 175, y: 26, width: 95, height: 32)
+        testBtn.bezelStyle = .rounded
+        content.addSubview(testBtn)
+
+        let saveBtn = NSButton(title: "Save Settings", target: self, action: #selector(saveFromWindow))
+        saveBtn.frame = NSRect(x: 332, y: 26, width: 124, height: 32)
+        saveBtn.bezelStyle = .rounded
+        saveBtn.keyEquivalent = "\r"
+        content.addSubview(saveBtn)
+
+        settingsWindow = win
+        refreshSettingsFields()
 
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            let newKey = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !newKey.isEmpty {
-                saveApiKey(newKey)
-                updateStatus("★ [Key Saved]", toolTip: "API Key saved successfully!")
-            }
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    func refreshSettingsFields() {
+        providerPopup?.selectItem(withTitle: selectedProvider.rawValue)
+        apiKeyField?.stringValue = currentApiKey
+        modelField?.stringValue = customModel
+        baseURLField?.stringValue = customBaseURL
+
+        let active = resolvedProvider()
+        let permOK = hasScreenRecordingPermission()
+        statusLabel?.stringValue = "Detected: \(active.rawValue) • Model: \(resolvedModel(for: active)) • Screen Capture: \(permOK ? "OK" : "Permission Needed")"
+    }
+
+    @objc func providerChanged(_ sender: NSPopUpButton) {
+        if let title = sender.titleOfSelectedItem, let p = AIProvider(rawValue: title) {
+            modelField?.placeholderString = p == .auto ? "Leave blank for provider default" : "Default: \(p.defaultModel)"
+            baseURLField?.placeholderString = p == .auto ? "Only needed for Custom (OpenAI-compatible)" : p.defaultBaseURL
         }
+    }
+
+    @objc func saveFromWindow() {
+        let key = apiKeyField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let providerTitle = providerPopup?.titleOfSelectedItem ?? AIProvider.auto.rawValue
+        let model = modelField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let url = baseURLField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        currentApiKey = key
+        selectedProvider = AIProvider(rawValue: providerTitle) ?? .auto
+        customModel = model
+        customBaseURL = url
+
+        saveConfig()
+        setIdleStatusIcon()
+        rebuildMenu()
+
+        let active = resolvedProvider()
+        statusLabel?.stringValue = "Saved! Active: \(active.rawValue) • Model: \(resolvedModel(for: active))"
+        statusLabel?.textColor = .systemGreen
     }
 
     // MARK: - Launch at Login (macOS LaunchAgent)
@@ -233,22 +468,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func startKeyPoller() {
         pollerThread = Thread { [weak self] in
             while let self = self, self.isPollerRunning {
-                // Keycodes on macOS:
-                // Command: 0x37 (L), 0x36 (R)
-                // Control: 0x3B (L), 0x3E (R)
-                // Option:  0x3A (L), 0x3D (R)
-                // S Key:   0x01
-                // F9 Key:  0x65
-
                 let cmd = CGEventSource.keyState(.combinedSessionState, key: 0x37) ||
                           CGEventSource.keyState(.combinedSessionState, key: 0x36)
-
                 let ctrl = CGEventSource.keyState(.combinedSessionState, key: 0x3B) ||
                            CGEventSource.keyState(.combinedSessionState, key: 0x3E)
-
                 let opt = CGEventSource.keyState(.combinedSessionState, key: 0x3A) ||
                           CGEventSource.keyState(.combinedSessionState, key: 0x3D)
-
                 let sKey = CGEventSource.keyState(.combinedSessionState, key: 0x01)
                 let f9Key = CGEventSource.keyState(.combinedSessionState, key: 0x65)
 
@@ -277,25 +502,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pollerThread?.start()
     }
 
-    // MARK: - Screen Capture & Solve
+    // MARK: - Screen Capture & Multi-Provider Solve
     func triggerScanAndSolve() {
         guard !isProcessing else { return }
 
-        if currentApiKey.isEmpty {
-            updateStatus("⚠️ [Set API Key]", toolTip: "Click menu to set your Gemini API key")
-            showApiKeyDialog()
+        let provider = resolvedProvider()
+        if currentApiKey.isEmpty && provider != .custom {
+            updateStatusText("⚠", toolTip: "No API key set. Click to open Settings.")
+            showSettingsWindow()
             return
         }
 
         isProcessing = true
-        updateStatus("⚡ Scanning...", toolTip: "Capturing screen and analyzing with Gemini...")
+        updateStatusText("…", toolTip: "Capturing screen and querying \(provider.rawValue)...")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
             guard let base64Data = self.captureScreenAsBase64() else {
-                self.logToFile("Failed to capture screen. Screen Recording permission is likely missing.")
-                self.updateStatus("❌ [Capture Error]", toolTip: "Screen capture failed. Check Screen Recording permissions.")
+                self.logToFile("Failed to capture screen. Screen Recording permission missing.")
+                self.updateStatusText("✗", toolTip: "Screen capture failed. Check Screen Recording permissions.")
                 self.isProcessing = false
                 DispatchQueue.main.async {
                     self.showScreenRecordingPermissionAlert()
@@ -303,33 +529,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            self.callGeminiVision(base64Image: base64Data) { result in
+            self.callVisionProvider(provider: provider, base64Image: base64Data) { result in
                 DispatchQueue.main.async {
                     self.isProcessing = false
                     switch result {
                     case .success(let responseText):
-                        self.handleGeminiSuccess(responseText)
+                        self.handleSolveSuccess(responseText)
                     case .failure(let error):
-                        self.logToFile("Gemini error: \(error.localizedDescription)")
-                        self.updateStatus("❌ [Solve Error]", toolTip: error.localizedDescription)
+                        self.logToFile("\(provider.rawValue) error: \(error.localizedDescription)")
+                        self.updateStatusText("✗", toolTip: "\(provider.rawValue) error: \(error.localizedDescription)")
+                        self.statusLabel?.stringValue = "Error: \(error.localizedDescription)"
+                        self.statusLabel?.textColor = .systemRed
                     }
                 }
             }
         }
     }
 
-    // MARK: - Screen Recording Permission Helpers
-    func checkScreenRecordingPermission(promptIfNeeded: Bool = false) {
+    func hasScreenRecordingPermission() -> Bool {
         if #available(macOS 10.15, *) {
-            let hasAccess = CGPreflightScreenCaptureAccess()
-            if !hasAccess {
-                logToFile("Screen recording access not granted yet.")
-                if promptIfNeeded {
-                    showScreenRecordingPermissionAlert()
-                }
-            } else {
-                logToFile("Screen recording access verified.")
+            return CGPreflightScreenCaptureAccess()
+        }
+        return true
+    }
+
+    func checkScreenRecordingPermission(promptIfNeeded: Bool = false) {
+        if !hasScreenRecordingPermission() {
+            logToFile("Screen recording access not granted yet.")
+            if promptIfNeeded {
+                showScreenRecordingPermissionAlert()
             }
+        } else {
+            logToFile("Screen recording access verified.")
         }
     }
 
@@ -340,7 +571,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.messageText = "Screen Recording Permission Required"
-        alert.informativeText = "macOS requires Screen Recording permission for shirSEARCH to capture and solve questions.\n\n1. Click 'Open System Settings' below\n2. Turn ON the toggle for Terminal (or shirSEARCH.app)\n3. If it is already on, toggle it OFF and ON again\n4. Try pressing Cmd+Ctrl+Opt or F9 again!"
+        alert.informativeText = "macOS requires Screen Recording permission for shirSEARCH to capture and solve questions.\n\n1. Click 'Open System Settings' below\n2. Turn ON the toggle for shirSEARCH (or Terminal)\n3. Quit & reopen shirSEARCH if prompted."
         alert.addButton(withTitle: "Open System Settings")
         alert.addButton(withTitle: "Cancel")
 
@@ -372,84 +603,180 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
+    func callVisionProvider(provider: AIProvider, base64Image: String, completion: @escaping (Result<String, Error>) -> Void) {
+        switch provider {
+        case .gemini:
+            callGeminiVision(base64Image: base64Image, completion: completion)
+        case .anthropic:
+            callAnthropicVision(base64Image: base64Image, completion: completion)
+        case .openai, .openrouter, .groq, .custom, .auto:
+            callOpenAICompatibleVision(provider: provider, base64Image: base64Image, completion: completion)
+        }
+    }
+
     func callGeminiVision(base64Image: String, completion: @escaping (Result<String, Error>) -> Void) {
-        let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(defaultModel):generateContent?key=\(currentApiKey)"
+        let model = resolvedModel(for: .gemini)
+        let base = resolvedBaseURL(for: .gemini).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let urlString = "\(base)/models/\(model):generateContent?key=\(currentApiKey)"
         guard let url = URL(string: urlString) else {
-            completion(.failure(NSError(domain: "shirSEARCH", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid API URL"])))
+            completion(.failure(makeError("Invalid Gemini URL")))
             return
         }
 
-        let promptText = "Analyze this screen capture immediately. Find the main multiple-choice or true/false question. Answer with ONLY a single line in this exact format: [ANSWER: X] Reasoning. Where X is A, B, C, or D (or True/False). Keep explanation strictly under 15 words. Be accurate and fast."
-
-        let jsonPayload: [String: Any] = [
-            "contents": [
-                [
-                    "parts": [
-                        ["text": promptText],
-                        [
-                            "inline_data": [
-                                "mime_type": "image/jpeg",
-                                "data": base64Image
-                            ]
-                        ]
-                    ]
+        let payload: [String: Any] = [
+            "contents": [[
+                "parts": [
+                    ["text": systemPrompt],
+                    ["inline_data": ["mime_type": "image/jpeg", "data": base64Image]]
                 ]
-            ],
-            "generationConfig": [
-                "temperature": 0.1,
-                "maxOutputTokens": 60
-            ]
+            ]],
+            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 60]
         ]
 
-        guard let requestData = try? JSONSerialization.data(withJSONObject: jsonPayload, options: []) else {
-            completion(.failure(NSError(domain: "shirSEARCH", code: 400, userInfo: [NSLocalizedDescriptionKey: "Failed to encode JSON payload"])))
+        sendJSONRequest(url: url, headers: ["Content-Type": "application/json"], payload: payload, parse: { data in
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = json["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]],
+                  let text = parts.first?["text"] as? String else {
+                return .failure(self.makeError("Failed to parse Gemini response"))
+            }
+            return .success(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }, completion: completion)
+    }
+
+    func callAnthropicVision(base64Image: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let model = resolvedModel(for: .anthropic)
+        let urlString = resolvedBaseURL(for: .anthropic)
+        guard let url = URL(string: urlString) else {
+            completion(.failure(makeError("Invalid Anthropic URL")))
+            return
+        }
+
+        let payload: [String: Any] = [
+            "model": model,
+            "max_tokens": 80,
+            "messages": [[
+                "role": "user",
+                "content": [
+                    [
+                        "type": "image",
+                        "source": [
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": base64Image
+                        ]
+                    ],
+                    ["type": "text", "text": systemPrompt]
+                ]
+            ]]
+        ]
+
+        let headers = [
+            "Content-Type": "application/json",
+            "x-api-key": currentApiKey,
+            "anthropic-version": "2023-06-01"
+        ]
+
+        sendJSONRequest(url: url, headers: headers, payload: payload, parse: { data in
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let content = json["content"] as? [[String: Any]],
+                  let text = content.first?["text"] as? String else {
+                return .failure(self.makeError("Failed to parse Anthropic response"))
+            }
+            return .success(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }, completion: completion)
+    }
+
+    func callOpenAICompatibleVision(provider: AIProvider, base64Image: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let model = resolvedModel(for: provider)
+        let urlString = resolvedBaseURL(for: provider)
+        guard let url = URL(string: urlString) else {
+            completion(.failure(makeError("Invalid endpoint URL: \(urlString)")))
+            return
+        }
+
+        let payload: [String: Any] = [
+            "model": model,
+            "max_tokens": 80,
+            "temperature": 0.1,
+            "messages": [[
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": systemPrompt],
+                    [
+                        "type": "image_url",
+                        "image_url": ["url": "data:image/jpeg;base64,\(base64Image)"]
+                    ]
+                ]
+            ]]
+        ]
+
+        var headers = ["Content-Type": "application/json"]
+        if !currentApiKey.isEmpty {
+            headers["Authorization"] = "Bearer \(currentApiKey)"
+        }
+        if provider == .openrouter {
+            headers["HTTP-Referer"] = "https://github.com/ShirishSingh0/shirSEARCH"
+            headers["X-Title"] = "shirSEARCH"
+        }
+
+        sendJSONRequest(url: url, headers: headers, payload: payload, parse: { data in
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let message = choices.first?["message"] as? [String: Any],
+                  let text = message["content"] as? String else {
+                return .failure(self.makeError("Failed to parse \(provider.rawValue) response"))
+            }
+            return .success(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }, completion: completion)
+    }
+
+    func sendJSONRequest(
+        url: URL,
+        headers: [String: String],
+        payload: [String: Any],
+        parse: @escaping (Data) -> Result<String, Error>,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        guard let requestData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            completion(.failure(makeError("Failed to encode JSON payload")))
             return
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = requestData
-        request.timeoutInterval = 15
+        request.timeoutInterval = 20
+        for (k, v) in headers {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
 
-        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { data, response, error in
             if let error = error {
                 completion(.failure(error))
                 return
             }
-
             guard let data = data else {
-                completion(.failure(NSError(domain: "shirSEARCH", code: 500, userInfo: [NSLocalizedDescriptionKey: "Empty response from Gemini"])))
+                completion(.failure(self.makeError("Empty response from API")))
                 return
             }
-
-            if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
-                let errBody = String(data: data, encoding: .utf8) ?? "Unknown HTTP \(httpResponse.statusCode)"
-                completion(.failure(NSError(domain: "shirSEARCH", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "API Error (\(httpResponse.statusCode)): \(errBody)"])))
+            if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
+                let errBody = String(data: data, encoding: .utf8) ?? "HTTP \(httpResponse.statusCode)"
+                completion(.failure(self.makeError("API Error (\(httpResponse.statusCode)): \(errBody)")))
                 return
             }
-
-            guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-                  let candidates = json["candidates"] as? [[String: Any]],
-                  let firstCandidate = candidates.first,
-                  let content = firstCandidate["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]],
-                  let firstPart = parts.first,
-                  let text = firstPart["text"] as? String else {
-                completion(.failure(NSError(domain: "shirSEARCH", code: 500, userInfo: [NSLocalizedDescriptionKey: "Failed to parse Gemini response"])))
-                return
-            }
-
-            completion(.success(text.trimmingCharacters(in: .whitespacesAndNewlines)))
-        }
-
-        task.resume()
+            completion(parse(data))
+        }.resume()
     }
 
-    func handleGeminiSuccess(_ responseText: String) {
-        logToFile("Gemini Answer: \(responseText)")
+    func makeError(_ msg: String) -> NSError {
+        return NSError(domain: "shirSEARCH", code: 500, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
 
-        // Extract option letter A, B, C, D (or True/False)
+    func handleSolveSuccess(_ responseText: String) {
+        logToFile("Answer: \(responseText)")
+
         var solvedLetter = "?"
         var explanation = responseText
 
@@ -462,19 +789,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             explanation = regex.stringByReplacingMatches(in: responseText, options: [], range: NSRange(location: 0, length: responseText.utf16.count), withTemplate: "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // Color emoji badges for quick glance in Menu Bar
         let badge: String
         switch solvedLetter {
         case "A": badge = "🟢 A"
         case "B": badge = "🔵 B"
         case "C": badge = "🟣 C"
         case "D": badge = "🟠 D"
-        default:  badge = "★ [\(solvedLetter)]"
+        default:  badge = "[\(solvedLetter)]"
         }
 
         let tooltipText = "Option: \(solvedLetter)\n\(explanation)"
-
-        updateStatus(badge, toolTip: tooltipText)
+        updateStatusText(badge, toolTip: tooltipText)
+        statusLabel?.stringValue = "Last result: \(badge) — \(explanation)"
+        statusLabel?.textColor = .labelColor
     }
 
     // MARK: - Logging
