@@ -23,8 +23,8 @@ enum AIProvider: String, CaseIterable {
         case .gemini:     return "gemini-2.5-flash-lite"
         case .openai:     return "gpt-4o-mini"
         case .anthropic:  return "claude-sonnet-4-20250514"
-        case .openrouter: return "google/gemini-2.5-flash"
-        case .groq:       return "meta-llama/llama-4-scout-17b-16e-instruct"
+        case .openrouter: return "openrouter/free"
+        case .groq:       return "qwen/qwen3.8-27b"
         case .custom:     return "gpt-4o-mini"
         }
     }
@@ -43,7 +43,7 @@ enum AIProvider: String, CaseIterable {
 
     static func detect(from key: String) -> AIProvider {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("AIza") { return .gemini }
+        if trimmed.hasPrefix("AIza") || trimmed.hasPrefix("AQ.") { return .gemini }
         if trimmed.hasPrefix("sk-ant-") { return .anthropic }
         if trimmed.hasPrefix("sk-or-") { return .openrouter }
         if trimmed.hasPrefix("gsk_") { return .groq }

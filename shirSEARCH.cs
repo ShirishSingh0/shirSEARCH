@@ -129,7 +129,7 @@ namespace shirSEARCH
         {
             if (string.IsNullOrEmpty(key)) return "Google Gemini";
             string trimmed = key.Trim();
-            if (trimmed.StartsWith("AIza")) return "Google Gemini";
+            if (trimmed.StartsWith("AIza") || trimmed.StartsWith("AQ.")) return "Google Gemini";
             if (trimmed.StartsWith("sk-ant-")) return "Anthropic Claude";
             if (trimmed.StartsWith("sk-or-")) return "OpenRouter";
             if (trimmed.StartsWith("gsk_")) return "Groq";
@@ -144,8 +144,8 @@ namespace shirSEARCH
                 case "Google Gemini": return "gemini-2.5-flash-lite";
                 case "OpenAI": return "gpt-4o-mini";
                 case "Anthropic Claude": return "claude-sonnet-4-20250514";
-                case "OpenRouter": return "google/gemini-2.5-flash";
-                case "Groq": return "meta-llama/llama-4-scout-17b-16e-instruct";
+                case "OpenRouter": return "openrouter/free";
+                case "Groq": return "qwen/qwen3.8-27b";
                 case "Custom (OpenAI-Compatible)": return "gpt-4o-mini";
                 default: return "gemini-2.5-flash-lite";
             }
