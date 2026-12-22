@@ -79,10 +79,22 @@ namespace shirSEARCH
         private const int CAPTUREBLT = 0x40000000;
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011; // Stealth recording exclusion
 
-        // Configuration
-        private const string DEFAULT_GEMINI_API_KEY = "";
-        private const string GEMINI_MODEL = "gemini-2.5-flash-lite";
-        private string currentApiKey;
+        private static readonly string[] PROVIDERS = new string[]
+        {
+            "Auto-Detect",
+            "Google Gemini",
+            "OpenAI",
+            "Anthropic Claude",
+            "OpenRouter",
+            "Groq",
+            "Custom (OpenAI-Compatible)"
+        };
+
+        // Configuration (loaded from config.json or apikey.txt)
+        private string currentApiKey = "";
+        private string selectedProvider = "Auto-Detect";
+        private string customModel = "";
+        private string customBaseUrl = "";
 
         // Global Key Polling Thread
         private Thread pollerThread;
@@ -96,94 +108,290 @@ namespace shirSEARCH
         public MainWindow()
         {
             SetProcessDPIAware();
-            LoadApiKey();
+            LoadConfig();
             InitializeStealthTaskbarForm();
             SetupTray();
             StartGlobalKeyPoller();
-            LogToFile("shirSEARCH started in Stealth Taskbar Mode. Ready for triggers.");
+            LogToFile("shirSEARCH started in Stealth Taskbar Mode. Provider=" + ResolveProvider());
         }
 
-        private string GetConfigFilePath()
+        // --- Provider Helpers ---
+        private string ResolveProvider()
+        {
+            if (!string.IsNullOrEmpty(selectedProvider) && selectedProvider != "Auto-Detect")
+            {
+                return selectedProvider;
+            }
+            return DetectProviderFromKey(currentApiKey);
+        }
+
+        private static string DetectProviderFromKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return "Google Gemini";
+            string trimmed = key.Trim();
+            if (trimmed.StartsWith("AIza")) return "Google Gemini";
+            if (trimmed.StartsWith("sk-ant-")) return "Anthropic Claude";
+            if (trimmed.StartsWith("sk-or-")) return "OpenRouter";
+            if (trimmed.StartsWith("gsk_")) return "Groq";
+            if (trimmed.StartsWith("sk-")) return "OpenAI";
+            return "OpenAI";
+        }
+
+        private static string GetDefaultModel(string provider)
+        {
+            switch (provider)
+            {
+                case "Google Gemini": return "gemini-2.5-flash-lite";
+                case "OpenAI": return "gpt-4o-mini";
+                case "Anthropic Claude": return "claude-sonnet-4-20250514";
+                case "OpenRouter": return "google/gemini-2.5-flash";
+                case "Groq": return "meta-llama/llama-4-scout-17b-16e-instruct";
+                case "Custom (OpenAI-Compatible)": return "gpt-4o-mini";
+                default: return "gemini-2.5-flash-lite";
+            }
+        }
+
+        private static string GetDefaultBaseUrl(string provider)
+        {
+            switch (provider)
+            {
+                case "Google Gemini": return "https://generativelanguage.googleapis.com/v1beta";
+                case "OpenAI": return "https://api.openai.com/v1/chat/completions";
+                case "Anthropic Claude": return "https://api.anthropic.com/v1/messages";
+                case "OpenRouter": return "https://openrouter.ai/api/v1/chat/completions";
+                case "Groq": return "https://api.groq.com/openai/v1/chat/completions";
+                case "Custom (OpenAI-Compatible)": return "http://localhost:11434/v1/chat/completions";
+                default: return "https://api.openai.com/v1/chat/completions";
+            }
+        }
+
+        private string GetResolvedModel(string provider)
+        {
+            return string.IsNullOrEmpty(customModel) ? GetDefaultModel(provider) : customModel.Trim();
+        }
+
+        private string GetResolvedBaseUrl(string provider)
+        {
+            return string.IsNullOrEmpty(customBaseUrl) ? GetDefaultBaseUrl(provider) : customBaseUrl.Trim();
+        }
+
+        // --- Config Persistence (config.json + legacy apikey.txt) ---
+        private string GetApiKeyFilePath()
         {
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "apikey.txt");
         }
 
-        private void LoadApiKey()
+        private string GetConfigJsonPath()
+        {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
+        }
+
+        private static string ReadJsonStringField(string json, string fieldName)
+        {
+            Match m = Regex.Match(json, "\"" + Regex.Escape(fieldName) + "\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+            if (m.Success)
+            {
+                return UnescapeJson(m.Groups[1].Value);
+            }
+            return "";
+        }
+
+        private void LoadConfig()
         {
             try
             {
-                string path = GetConfigFilePath();
-                if (File.Exists(path))
+                string jsonPath = GetConfigJsonPath();
+                if (File.Exists(jsonPath))
                 {
-                    string saved = File.ReadAllText(path).Trim();
-                    if (!string.IsNullOrEmpty(saved))
+                    string json = File.ReadAllText(jsonPath, Encoding.UTF8);
+                    currentApiKey = ReadJsonStringField(json, "apiKey").Trim();
+                    string prov = ReadJsonStringField(json, "provider").Trim();
+                    if (!string.IsNullOrEmpty(prov)) selectedProvider = prov;
+                    customModel = ReadJsonStringField(json, "model").Trim();
+                    customBaseUrl = ReadJsonStringField(json, "baseUrl").Trim();
+                    if (!string.IsNullOrEmpty(currentApiKey))
                     {
-                        currentApiKey = saved;
-                        LogToFile("Loaded custom API key from apikey.txt");
+                        LogToFile("Loaded config from config.json (provider=" + ResolveProvider() + ")");
                         return;
                     }
                 }
             }
-            catch {}
-            currentApiKey = DEFAULT_GEMINI_API_KEY;
+            catch { }
+
+            try
+            {
+                string keyPath = GetApiKeyFilePath();
+                if (File.Exists(keyPath))
+                {
+                    string saved = File.ReadAllText(keyPath, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(saved))
+                    {
+                        currentApiKey = saved;
+                        selectedProvider = "Auto-Detect";
+                        LogToFile("Loaded API key from apikey.txt (detected=" + ResolveProvider() + ")");
+                        return;
+                    }
+                }
+            }
+            catch { }
+
+            currentApiKey = "";
         }
 
-        private void SaveApiKey(string key)
+        private void SaveConfig()
         {
             try
             {
-                currentApiKey = key;
-                File.WriteAllText(GetConfigFilePath(), key);
-                LogToFile("Saved new API key to apikey.txt");
+                string json = "{\n" +
+                              "  \"apiKey\": \"" + EscapeJson(currentApiKey) + "\",\n" +
+                              "  \"provider\": \"" + EscapeJson(selectedProvider) + "\",\n" +
+                              "  \"model\": \"" + EscapeJson(customModel) + "\",\n" +
+                              "  \"baseUrl\": \"" + EscapeJson(customBaseUrl) + "\"\n" +
+                              "}";
+                File.WriteAllText(GetConfigJsonPath(), json, Encoding.UTF8);
+
+                if (!string.IsNullOrEmpty(currentApiKey))
+                {
+                    File.WriteAllText(GetApiKeyFilePath(), currentApiKey, Encoding.UTF8);
+                }
+                LogToFile("Saved config (provider=" + ResolveProvider() + ", model=" + GetResolvedModel(ResolveProvider()) + ")");
             }
             catch (Exception ex)
             {
-                LogToFile("Failed to save API key: " + ex.Message);
+                LogToFile("Failed to save config: " + ex.Message);
             }
         }
 
-        private void ShowApiKeyDialog()
+        private void ShowSettingsDialog()
         {
             using (Form prompt = new Form())
             {
-                prompt.Width = 480;
-                prompt.Height = 200;
+                prompt.Width = 500;
+                prompt.Height = 350;
                 prompt.FormBorderStyle = FormBorderStyle.FixedDialog;
-                prompt.Text = "shirSEARCH - Set Gemini API Key";
+                prompt.Text = "shirSEARCH - Settings & API Key";
                 prompt.StartPosition = FormStartPosition.CenterScreen;
                 prompt.BackColor = Color.FromArgb(11, 19, 43);
                 prompt.ForeColor = Color.White;
                 prompt.MaximizeBox = false;
                 prompt.MinimizeBox = false;
 
-                Label textLabel = new Label()
+                Label headerLabel = new Label()
                 {
                     Left = 20,
-                    Top = 18,
-                    Width = 420,
-                    Text = "Enter your Google Gemini API Key (starts with AIzaSy...):",
+                    Top = 14,
+                    Width = 445,
+                    Height = 22,
+                    Text = "Multi-Provider AI Setup (Gemini, OpenAI, Claude, OpenRouter, Groq, Custom)",
                     ForeColor = Color.FromArgb(45, 212, 191),
-                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                    Font = new Font("Segoe UI", 9f, FontStyle.Bold)
                 };
 
-                TextBox textBox = new TextBox()
+                Label provLabel = new Label()
                 {
                     Left = 20,
-                    Top = 50,
-                    Width = 420,
+                    Top = 48,
+                    Width = 105,
+                    Text = "Provider:",
+                    ForeColor = Color.LightGray,
+                    Font = new Font("Segoe UI", 9f)
+                };
+                ComboBox provCombo = new ComboBox()
+                {
+                    Left = 130,
+                    Top = 45,
+                    Width = 330,
+                    DropDownStyle = ComboBoxStyle.DropDownList,
+                    BackColor = Color.FromArgb(23, 37, 84),
+                    ForeColor = Color.White,
+                    Font = new Font("Segoe UI", 9.5f)
+                };
+                provCombo.Items.AddRange(PROVIDERS);
+                int idx = Array.IndexOf(PROVIDERS, selectedProvider);
+                provCombo.SelectedIndex = idx >= 0 ? idx : 0;
+
+                Label keyLabel = new Label()
+                {
+                    Left = 20,
+                    Top = 90,
+                    Width = 105,
+                    Text = "API Key:",
+                    ForeColor = Color.LightGray,
+                    Font = new Font("Segoe UI", 9f)
+                };
+                TextBox keyBox = new TextBox()
+                {
+                    Left = 130,
+                    Top = 87,
+                    Width = 330,
                     Text = currentApiKey,
                     BackColor = Color.FromArgb(23, 37, 84),
                     ForeColor = Color.White,
                     BorderStyle = BorderStyle.FixedSingle,
-                    Font = new Font("Segoe UI", 10f)
+                    Font = new Font("Segoe UI", 9.5f)
+                };
+
+                Label modelLabel = new Label()
+                {
+                    Left = 20,
+                    Top = 132,
+                    Width = 105,
+                    Text = "Model (opt.):",
+                    ForeColor = Color.LightGray,
+                    Font = new Font("Segoe UI", 9f)
+                };
+                TextBox modelBox = new TextBox()
+                {
+                    Left = 130,
+                    Top = 129,
+                    Width = 330,
+                    Text = customModel,
+                    BackColor = Color.FromArgb(23, 37, 84),
+                    ForeColor = Color.White,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Font = new Font("Segoe UI", 9.5f)
+                };
+
+                Label urlLabel = new Label()
+                {
+                    Left = 20,
+                    Top = 174,
+                    Width = 105,
+                    Text = "Endpoint (opt.):",
+                    ForeColor = Color.LightGray,
+                    Font = new Font("Segoe UI", 9f)
+                };
+                TextBox urlBox = new TextBox()
+                {
+                    Left = 130,
+                    Top = 171,
+                    Width = 330,
+                    Text = customBaseUrl,
+                    BackColor = Color.FromArgb(23, 37, 84),
+                    ForeColor = Color.White,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Font = new Font("Segoe UI", 9.5f)
+                };
+
+                Label hintLabel = new Label()
+                {
+                    Left = 20,
+                    Top = 212,
+                    Width = 445,
+                    Height = 36,
+                    ForeColor = Color.FromArgb(148, 163, 184),
+                    Font = new Font("Segoe UI", 8.2f),
+                    Text = "Leave Model/Endpoint blank for defaults.\n" +
+                           "Active: " + ResolveProvider() + "  |  Model: " + GetResolvedModel(ResolveProvider())
                 };
 
                 Button saveBtn = new Button()
                 {
-                    Text = "Save Key",
-                    Left = 240,
-                    Width = 95,
-                    Top = 96,
+                    Text = "Save Settings",
+                    Left = 245,
+                    Width = 110,
+                    Height = 32,
+                    Top = 262,
                     DialogResult = DialogResult.OK,
                     BackColor = Color.FromArgb(16, 185, 129),
                     ForeColor = Color.White,
@@ -196,9 +404,10 @@ namespace shirSEARCH
                 Button cancelBtn = new Button()
                 {
                     Text = "Cancel",
-                    Left = 345,
+                    Left = 365,
                     Width = 95,
-                    Top = 96,
+                    Height = 32,
+                    Top = 262,
                     DialogResult = DialogResult.Cancel,
                     BackColor = Color.FromArgb(31, 41, 55),
                     ForeColor = Color.White,
@@ -208,11 +417,27 @@ namespace shirSEARCH
                 };
                 cancelBtn.FlatAppearance.BorderSize = 0;
 
+                provCombo.SelectedIndexChanged += delegate
+                {
+                    string chosen = provCombo.SelectedItem.ToString();
+                    string active = chosen == "Auto-Detect" ? DetectProviderFromKey(keyBox.Text) : chosen;
+                    hintLabel.Text = "Leave Model/Endpoint blank for defaults.\n" +
+                                     "Default model: " + GetDefaultModel(active) + "  |  URL: " + GetDefaultBaseUrl(active);
+                };
+
                 saveBtn.Click += delegate { prompt.Close(); };
                 cancelBtn.Click += delegate { prompt.Close(); };
 
-                prompt.Controls.Add(textLabel);
-                prompt.Controls.Add(textBox);
+                prompt.Controls.Add(headerLabel);
+                prompt.Controls.Add(provLabel);
+                prompt.Controls.Add(provCombo);
+                prompt.Controls.Add(keyLabel);
+                prompt.Controls.Add(keyBox);
+                prompt.Controls.Add(modelLabel);
+                prompt.Controls.Add(modelBox);
+                prompt.Controls.Add(urlLabel);
+                prompt.Controls.Add(urlBox);
+                prompt.Controls.Add(hintLabel);
                 prompt.Controls.Add(saveBtn);
                 prompt.Controls.Add(cancelBtn);
                 prompt.AcceptButton = saveBtn;
@@ -220,16 +445,19 @@ namespace shirSEARCH
 
                 if (prompt.ShowDialog() == DialogResult.OK)
                 {
-                    string newKey = textBox.Text.Trim();
-                    if (!string.IsNullOrEmpty(newKey))
+                    currentApiKey = keyBox.Text.Trim();
+                    selectedProvider = provCombo.SelectedItem != null ? provCombo.SelectedItem.ToString() : "Auto-Detect";
+                    customModel = modelBox.Text.Trim();
+                    customBaseUrl = urlBox.Text.Trim();
+                    SaveConfig();
+
+                    string active = ResolveProvider();
+                    this.Text = "★ shirSEARCH [" + active + "]";
+                    if (trayIcon != null)
                     {
-                        SaveApiKey(newKey);
-                        if (trayIcon != null)
-                        {
-                            trayIcon.BalloonTipTitle = "shirSEARCH";
-                            trayIcon.BalloonTipText = "API Key saved successfully!";
-                            trayIcon.ShowBalloonTip(3000);
-                        }
+                        trayIcon.BalloonTipTitle = "shirSEARCH";
+                        trayIcon.BalloonTipText = "Saved! Active: " + active + " (" + GetResolvedModel(active) + ")";
+                        trayIcon.ShowBalloonTip(3000);
                     }
                 }
             }
@@ -292,17 +520,13 @@ namespace shirSEARCH
                     bool sKey = (GetAsyncKeyState(0x53) & 0x8000) != 0; // S key
                     bool f9   = (GetAsyncKeyState(0x78) & 0x8000) != 0; // F9 key
 
-                    // Trigger 1: Ctrl + Win + Alt
                     bool triggerCombo1 = ctrl && alt && win;
-                    // Trigger 2: Ctrl + Alt + S
                     bool triggerCombo2 = ctrl && alt && sKey;
-                    // Trigger 3: F9
                     bool triggerCombo3 = f9;
 
                     if (triggerCombo1 || triggerCombo2 || triggerCombo3)
                     {
                         long now = DateTime.UtcNow.Ticks;
-                        // Debounce 1.5 seconds
                         if (now - lastTriggerTicks > 15000000 && !isProcessing)
                         {
                             lastTriggerTicks = now;
@@ -312,9 +536,9 @@ namespace shirSEARCH
                         }
                     }
                 }
-                catch {}
+                catch { }
 
-                Thread.Sleep(25); // Check 40 times per second
+                Thread.Sleep(25);
             }
         }
 
@@ -343,20 +567,28 @@ namespace shirSEARCH
             return capturedImage;
         }
 
-        // --- Silent Whole-Page Screen Scan & Gemini Solver Flow ---
+        // --- Silent Whole-Page Screen Scan & Multi-Provider Solver Flow ---
         public void TriggerScanAndSolveSilently()
         {
             if (isProcessing) return;
+
+            string provider = ResolveProvider();
+            if (string.IsNullOrEmpty(currentApiKey) && provider != "Custom (OpenAI-Compatible)")
+            {
+                this.Text = "⚠ [SET API KEY] Right-click tray";
+                UpdateBadgeIcon("?");
+                if (trayIcon != null)
+                {
+                    trayIcon.Text = "shirSEARCH: No API key set. Right-click tray -> Settings.";
+                }
+                return;
+            }
+
             isProcessing = true;
 
-            try
-            {
-                SystemSounds.Asterisk.Play();
-            }
-            catch {}
+            try { SystemSounds.Asterisk.Play(); } catch { }
 
-            // Update Taskbar title immediately to indicate scanning
-            this.Text = "◌ [SCANNING PAGE WITH GEMINI...]";
+            this.Text = "◌ [SCANNING WITH " + provider.ToUpper() + "...]";
             UpdateBadgeIcon("…");
 
             if (trayIcon != null)
@@ -364,14 +596,12 @@ namespace shirSEARCH
                 trayIcon.Text = "shirSEARCH: Scanning whole page...";
             }
 
-            LogToFile("Starting whole-page scan in background (pure stealth)...");
+            LogToFile("Starting whole-page scan via " + provider + "...");
 
-            // Dispatch background thread for Gemini Vision
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    // 1. Capture whole screen silently
                     Bitmap screenBmp = CaptureWholeScreen();
                     byte[] imageBytes;
                     using (MemoryStream ms = new MemoryStream())
@@ -381,15 +611,13 @@ namespace shirSEARCH
                     }
                     screenBmp.Dispose();
 
-                    LogToFile("Full screen captured: " + imageBytes.Length + " bytes. Querying Gemini...");
+                    LogToFile("Full screen captured: " + imageBytes.Length + " bytes. Querying " + provider + "...");
 
                     string base64Image = Convert.ToBase64String(imageBytes);
+                    string result = CallVisionProvider(provider, base64Image);
+                    LogToFile(provider + " response: " + result.Substring(0, Math.Min(120, result.Length)));
 
-                    // 2. Call Gemini Vision API
-                    string geminiResult = CallGeminiVision(base64Image);
-                    LogToFile("Gemini response: " + geminiResult.Substring(0, Math.Min(120, geminiResult.Length)));
-
-                    this.BeginInvoke(new Action<string>(ProcessGeminiResultSilently), geminiResult);
+                    this.BeginInvoke(new Action<string>(ProcessResultSilently), result);
                 }
                 catch (Exception ex)
                 {
@@ -401,40 +629,96 @@ namespace shirSEARCH
                         UpdateBadgeIcon("X");
                         if (trayIcon != null)
                         {
-                            trayIcon.Text = "shirSEARCH Error. Right-click tray to set API key.";
+                            trayIcon.Text = "shirSEARCH Error. Right-click tray -> Settings.";
                         }
                     }));
                 }
             });
         }
 
-        private string CallGeminiVision(string base64Image)
+        private string GetSolverPrompt()
+        {
+            return "You are an automated expert question and exam solver.\n" +
+                   "Look at this screenshot of the computer screen.\n" +
+                   "1. Scan the whole page to find any question or test problem.\n" +
+                   "2. Read the question and all options (A, B, C, D or 1, 2, 3, 4, 5).\n" +
+                   "3. Solve it and choose the correct option.\n" +
+                   "4. Your VERY FIRST LINE must be EXACTLY:\n" +
+                   "ANSWER: [Letter]\n" +
+                   "For example: ANSWER: A or ANSWER: B or ANSWER: C or ANSWER: D\n" +
+                   "5. On the next lines, output:\n" +
+                   "QUESTION: [Question text found]\n" +
+                   "REASON: [1-2 sentences explaining why this option is correct].";
+        }
+
+        private string CallVisionProvider(string provider, string base64Image)
         {
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
-            string keyToUse = string.IsNullOrEmpty(currentApiKey) ? DEFAULT_GEMINI_API_KEY : currentApiKey;
-            string url = "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + keyToUse;
+            string model = GetResolvedModel(provider);
+            string baseUrl = GetResolvedBaseUrl(provider);
+            string promptText = GetSolverPrompt();
 
+            if (provider == "Google Gemini")
+            {
+                string url = baseUrl.TrimEnd('/') + "/models/" + model + ":generateContent?key=" + currentApiKey;
+                string body = "{\"contents\":[{\"parts\":[" +
+                              "{\"text\":\"" + EscapeJson(promptText) + "\"}," +
+                              "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":\"" + base64Image + "\"}}" +
+                              "]}]}";
+                string resp = PostJson(url, body, null);
+                Match m = Regex.Match(resp, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+                return m.Success ? UnescapeJson(m.Groups[1].Value) : resp;
+            }
+            else if (provider == "Anthropic Claude")
+            {
+                string body = "{\"model\":\"" + EscapeJson(model) + "\",\"max_tokens\":150,\"messages\":[{\"role\":\"user\",\"content\":[" +
+                              "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"" + base64Image + "\"}}," +
+                              "{\"type\":\"text\",\"text\":\"" + EscapeJson(promptText) + "\"}" +
+                              "]}]}";
+                WebHeaderCollection headers = new WebHeaderCollection();
+                headers.Add("x-api-key", currentApiKey);
+                headers.Add("anthropic-version", "2023-06-01");
+                string resp = PostJson(baseUrl, body, headers);
+                Match m = Regex.Match(resp, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+                return m.Success ? UnescapeJson(m.Groups[1].Value) : resp;
+            }
+            else
+            {
+                // OpenAI, OpenRouter, Groq, Custom (OpenAI-compatible)
+                string body = "{\"model\":\"" + EscapeJson(model) + "\",\"max_tokens\":150,\"temperature\":0.1,\"messages\":[{\"role\":\"user\",\"content\":[" +
+                              "{\"type\":\"text\",\"text\":\"" + EscapeJson(promptText) + "\"}," +
+                              "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," + base64Image + "\"}}" +
+                              "]}]}";
+                WebHeaderCollection headers = new WebHeaderCollection();
+                if (!string.IsNullOrEmpty(currentApiKey))
+                {
+                    headers.Add("Authorization", "Bearer " + currentApiKey);
+                }
+                if (provider == "OpenRouter")
+                {
+                    headers.Add("HTTP-Referer", "https://github.com/ShirishSingh0/shirSEARCH");
+                    headers.Add("X-Title", "shirSEARCH");
+                }
+                string resp = PostJson(baseUrl, body, headers);
+                Match m = Regex.Match(resp, "\"content\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+                return m.Success ? UnescapeJson(m.Groups[1].Value) : resp;
+            }
+        }
+
+        private static string PostJson(string url, string jsonBody, WebHeaderCollection extraHeaders)
+        {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
             req.ContentType = "application/json";
             req.Timeout = 30000;
 
-            string promptText = "You are an automated expert question and exam solver.\n" +
-                               "Look at this screenshot of the computer screen.\n" +
-                               "1. Scan the whole page to find any question or test problem.\n" +
-                               "2. Read the question and all options (A, B, C, D or 1, 2, 3, 4, 5).\n" +
-                               "3. Solve it and choose the correct option.\n" +
-                               "4. Your VERY FIRST LINE must be EXACTLY:\n" +
-                               "ANSWER: [Letter]\n" +
-                               "For example: ANSWER: A or ANSWER: B or ANSWER: C or ANSWER: D\n" +
-                               "5. On the next lines, output:\n" +
-                               "QUESTION: [Question text found]\n" +
-                               "REASON: [1-2 sentences explaining why this option is correct].";
-
-            string jsonBody = "{\"contents\":[{\"parts\":[" +
-                              "{\"text\":\"" + EscapeJson(promptText) + "\"}," +
-                              "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":\"" + base64Image + "\"}}" +
-                              "]}]}";
+            if (extraHeaders != null)
+            {
+                foreach (string key in extraHeaders.AllKeys)
+                {
+                    req.Headers.Add(key, extraHeaders[key]);
+                }
+            }
 
             byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
             req.ContentLength = bodyBytes.Length;
@@ -449,14 +733,7 @@ namespace shirSEARCH
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
-                    string jsonResp = sr.ReadToEnd();
-
-                    Match m = Regex.Match(jsonResp, "\"text\":\\s*\"(.*?)\"(,\\s*\"|\\]|\\})", RegexOptions.Singleline);
-                    if (m.Success)
-                    {
-                        return UnescapeJson(m.Groups[1].Value);
-                    }
-                    return jsonResp;
+                    return sr.ReadToEnd();
                 }
             }
             catch (WebException webEx)
@@ -470,17 +747,16 @@ namespace shirSEARCH
                         errDetails = sr.ReadToEnd();
                     }
                 }
-                throw new Exception("Gemini WebException: " + (string.IsNullOrEmpty(errDetails) ? webEx.Message : errDetails));
+                throw new Exception("API WebException: " + (string.IsNullOrEmpty(errDetails) ? webEx.Message : errDetails));
             }
         }
 
-        private void ProcessGeminiResultSilently(string rawText)
+        private void ProcessResultSilently(string rawText)
         {
             isProcessing = false;
             string letter = "A";
             string explanation = rawText;
 
-            // Extract letter A, B, C, or D
             Match letterMatch = Regex.Match(rawText, @"ANSWER:\s*\[?([A-Da-d1-5])\]?", RegexOptions.IgnoreCase);
             if (letterMatch.Success)
             {
@@ -502,14 +778,13 @@ namespace shirSEARCH
 
             explanation = Regex.Replace(rawText, @"^ANSWER:\s*.*?\n", "", RegexOptions.IgnoreCase).Trim();
 
-            // Clean 1-line reason for taskbar
             string cleanReason = explanation.Replace("\r", " ").Replace("\n", " ").Trim();
             if (cleanReason.Length > 45) cleanReason = cleanReason.Substring(0, 42) + "...";
 
-            // 1. UPDATE WINDOWS TASKBAR TITLE (Shows up directly on taskbar button!)
+            // 1. Update Windows Taskbar Title
             this.Text = "★ [ANSWER: " + letter + "]  " + cleanReason;
 
-            // 2. UPDATE TASKBAR & TRAY BADGE ICON
+            // 2. Update Taskbar & Tray Badge Icon
             UpdateBadgeIcon(letter);
 
             // 3. Update Tray Tooltip
@@ -521,11 +796,7 @@ namespace shirSEARCH
                 trayIcon.ShowBalloonTip(3000);
             }
 
-            try
-            {
-                SystemSounds.Exclamation.Play();
-            }
-            catch {}
+            try { SystemSounds.Exclamation.Play(); } catch { }
 
             LogToFile("Solution successfully updated on Taskbar: " + letter);
         }
@@ -584,7 +855,7 @@ namespace shirSEARCH
                     }
                 }
             }
-            catch {}
+            catch { }
         }
 
         private void LogToFile(string msg)
@@ -594,7 +865,7 @@ namespace shirSEARCH
                 string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "shirSEARCH.log");
                 File.AppendAllText(logPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + Environment.NewLine);
             }
-            catch {}
+            catch { }
         }
 
         private static string EscapeJson(string s)
@@ -621,7 +892,7 @@ namespace shirSEARCH
                 ContextMenu menu = new ContextMenu();
                 menu.MenuItems.Add("Scan Whole Page (Ctrl+Win+Alt / F9)", delegate { TriggerScanAndSolveSilently(); });
                 menu.MenuItems.Add("-");
-                menu.MenuItems.Add("🔑 Set Gemini API Key...", delegate { ShowApiKeyDialog(); });
+                menu.MenuItems.Add("Settings & API Key...", delegate { ShowSettingsDialog(); });
                 menu.MenuItems.Add("-");
                 menu.MenuItems.Add("Exit", delegate { Application.Exit(); });
                 trayIcon.ContextMenu = menu;
@@ -635,4 +906,3 @@ namespace shirSEARCH
         }
     }
 }
-
