@@ -158,9 +158,22 @@ namespace shirSEARCH
                 return Color.FromRgb(79, 70, 229);
             };
 
+            Func<string, List<string>> parseKeys = delegate(string raw)
+            {
+                List<string> list = new List<string>();
+                if (string.IsNullOrEmpty(raw)) return list;
+                string[] parts = raw.Split(new char[] { '\r', '\n', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string p in parts)
+                {
+                    string t = p.Trim();
+                    if (!string.IsNullOrEmpty(t) && !t.StartsWith("#") && !list.Contains(t)) list.Add(t);
+                }
+                return list;
+            };
+
             Func<string> getActiveKey = delegate
             {
-                return (keyVisible ? txtApiKey.Text : pwdApiKey.Password).Trim();
+                return (txtApiKey.Text ?? "").Trim();
             };
 
             Action refreshProviderUI = delegate
@@ -180,18 +193,21 @@ namespace shirSEARCH
                     }
                 }
 
-                string resolved = selectedProvider == "Auto-Detect" ? detectFromKey(getActiveKey()) : selectedProvider;
+                List<string> keys = parseKeys(getActiveKey());
+                string firstKey = keys.Count > 0 ? keys[0] : "";
+                string resolved = selectedProvider == "Auto-Detect" ? detectFromKey(firstKey) : selectedProvider;
                 string modelShow = string.IsNullOrEmpty(txtModel.Text.Trim()) ? defaultModelFor(resolved) : txtModel.Text.Trim();
-                bool hasKey = !string.IsNullOrEmpty(getActiveKey()) || resolved == "Custom (OpenAI-Compatible)";
+                bool hasKey = keys.Count > 0 || resolved == "Custom (OpenAI-Compatible)";
 
-                lblDetected.Text = resolved + "  •  " + modelShow;
+                string countLabel = keys.Count == 1 ? "1 key" : keys.Count + " keys";
+                lblDetected.Text = countLabel + "  •  " + resolved + "  •  " + modelShow;
                 homeProviderName.Text = resolved == "Custom (OpenAI-Compatible)" ? "Local Ollama" : resolved;
-                homeProviderModel.Text = modelShow;
+                homeProviderModel.Text = keys.Count > 1 ? countLabel + " (auto-rotate)  •  " + modelShow : modelShow;
 
                 if (hasKey)
                 {
                     statusPill.Background = new SolidColorBrush(Color.FromRgb(255, 146, 20));
-                    statusPillText.Text = resolved.ToUpper() + "  •  ACTIVE";
+                    statusPillText.Text = keys.Count > 1 ? keys.Count + " KEYS  •  ROTATING" : resolved.ToUpper() + "  •  ACTIVE";
                 }
                 else
                 {
@@ -500,22 +516,9 @@ namespace shirSEARCH
 
             btnToggleKey.Click += delegate
             {
-                if (!keyVisible)
-                {
-                    txtApiKey.Text = pwdApiKey.Password;
-                    pwdApiKey.Visibility = Visibility.Collapsed;
-                    txtApiKey.Visibility = Visibility.Visible;
-                    btnToggleKey.Content = "Hide";
-                    keyVisible = true;
-                }
-                else
-                {
-                    pwdApiKey.Password = txtApiKey.Text;
-                    txtApiKey.Visibility = Visibility.Collapsed;
-                    pwdApiKey.Visibility = Visibility.Visible;
-                    btnToggleKey.Content = "Show";
-                    keyVisible = false;
-                }
+                txtApiKey.Text = "";
+                pwdApiKey.Password = "";
+                refreshProviderUI();
             };
 
             pwdApiKey.PasswordChanged += delegate { refreshProviderUI(); };
@@ -846,21 +849,21 @@ namespace shirSEARCH
                 </Border.Background>
                 <StackPanel>
                   <DockPanel Margin='0,0,0,6'>
-                    <TextBlock x:Name='LblDetected' DockPanel.Dock='Right' Text='Google Gemini  •  gemini-2.5-flash-lite' Foreground='#A5B4FC' FontSize='11.5' FontWeight='Bold'/>
-                    <TextBlock Text='API Key' Foreground='#F1F5F9' FontSize='12.5' FontWeight='Bold'/>
+                    <TextBlock x:Name='LblDetected' DockPanel.Dock='Right' Text='0 keys  •  Google Gemini' Foreground='#A5B4FC' FontSize='11.5' FontWeight='Bold'/>
+                    <TextBlock Text='API Keys (one per line — auto-rotates on 429)' Foreground='#F1F5F9' FontSize='12.5' FontWeight='Bold'/>
                   </DockPanel>
-                  <Grid Margin='0,0,0,16'>
+                  <Grid Margin='0,0,0,14'>
                     <Grid.ColumnDefinitions>
                       <ColumnDefinition Width='*'/>
                       <ColumnDefinition Width='84'/>
                     </Grid.ColumnDefinitions>
-                    <Border Grid.Column='0' Background='#B00B101D' BorderBrush='#2EFFFFFF' BorderThickness='1' CornerRadius='14' Padding='4,2'>
+                    <Border Grid.Column='0' Background='#B00B101D' BorderBrush='#2EFFFFFF' BorderThickness='1' CornerRadius='14' Padding='4,4'>
                       <Grid>
-                        <PasswordBox x:Name='PwdApiKey' Height='32' Background='Transparent' Foreground='#F8FAFC' CaretBrush='#F8FAFC' BorderThickness='0' Padding='10,6' FontFamily='Consolas' FontSize='12'/>
-                        <TextBox x:Name='TxtApiKey' Height='32' Background='Transparent' Foreground='#F8FAFC' CaretBrush='#F8FAFC' BorderThickness='0' Padding='10,6' FontFamily='Consolas' FontSize='12' Visibility='Collapsed'/>
+                        <PasswordBox x:Name='PwdApiKey' Height='32' Background='Transparent' Foreground='#F8FAFC' CaretBrush='#F8FAFC' BorderThickness='0' Padding='10,6' FontFamily='Consolas' FontSize='12' Visibility='Collapsed'/>
+                        <TextBox x:Name='TxtApiKey' Height='70' AcceptsReturn='True' VerticalScrollBarVisibility='Auto' Background='Transparent' Foreground='#F8FAFC' CaretBrush='#F8FAFC' BorderThickness='0' Padding='10,6' FontFamily='Consolas' FontSize='11.5'/>
                       </Grid>
                     </Border>
-                    <Button x:Name='BtnToggleKey' Grid.Column='1' Style='{StaticResource LightPillBtn}' Content='SHOW' Height='38' Margin='10,0,0,0'/>
+                    <Button x:Name='BtnToggleKey' Grid.Column='1' Style='{StaticResource LightPillBtn}' Content='CLEAR' Height='36' VerticalAlignment='Top' Margin='10,0,0,0'/>
                   </Grid>
 
                   <UniformGrid Columns='2' Margin='0,0,0,18'>

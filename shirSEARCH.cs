@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -107,6 +108,11 @@ namespace shirSEARCH
         private string lastReason = "";
         private string lastScanTime = "";
 
+        // Multi-Key Rotation State
+        private int currentKeyIndex = 0;
+        private readonly Dictionary<string, DateTime> keyCooldowns = new Dictionary<string, DateTime>();
+        private readonly object keyLock = new object();
+
         // Global Key Polling Thread
         private Thread pollerThread;
         private volatile bool isPollerRunning = true;
@@ -136,13 +142,34 @@ namespace shirSEARCH
         }
 
         // --- Provider Helpers ---
-        private string ResolveProvider()
+        private static List<string> ParseApiKeys(string raw)
+        {
+            List<string> list = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return list;
+            string[] parts = raw.Split(new char[] { '\r', '\n', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string part in parts)
+            {
+                string trimmed = part.Trim();
+                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#")) continue;
+                if (!list.Contains(trimmed)) list.Add(trimmed);
+            }
+            return list;
+        }
+
+        private string GetProviderForKey(string apiKey)
         {
             if (!string.IsNullOrEmpty(selectedProvider) && selectedProvider != "Auto-Detect")
             {
                 return selectedProvider;
             }
-            return DetectProviderFromKey(currentApiKey);
+            return DetectProviderFromKey(apiKey);
+        }
+
+        private string ResolveProvider()
+        {
+            List<string> keys = ParseApiKeys(currentApiKey);
+            string firstKey = keys.Count > 0 ? keys[currentKeyIndex % keys.Count] : "";
+            return GetProviderForKey(firstKey);
         }
 
         private static string DetectProviderFromKey(string key)
@@ -437,31 +464,30 @@ namespace shirSEARCH
         {
             if (isProcessing) return;
 
-            string provider = ResolveProvider();
-            if (string.IsNullOrEmpty(currentApiKey) && provider != "Custom (OpenAI-Compatible)")
+            List<string> keys = ParseApiKeys(currentApiKey);
+            bool isLocalCustom = (selectedProvider == "Custom (OpenAI-Compatible)");
+            if (keys.Count == 0 && !isLocalCustom)
             {
                 this.Text = "⚠ [SET API KEY] Right-click tray";
                 UpdateBadgeIcon("?");
-                if (trayIcon != null)
-                {
-                    trayIcon.Text = "shirSEARCH: No API key set. Right-click tray -> Settings.";
-                }
+                SetTrayTextSafe("shirSEARCH: No API key set. Right-click tray -> Settings.");
                 return;
             }
+            if (keys.Count == 0 && isLocalCustom)
+            {
+                keys.Add("");
+            }
 
+            string startProvider = GetProviderForKey(keys[currentKeyIndex % keys.Count]);
             isProcessing = true;
 
             try { SystemSounds.Asterisk.Play(); } catch { }
 
-            this.Text = "◌ [SCANNING WITH " + provider.ToUpper() + "...]";
+            this.Text = "◌ [SCANNING WITH " + startProvider.ToUpper() + "...]";
             UpdateBadgeIcon("…");
+            SetTrayTextSafe("shirSEARCH: Scanning whole page...");
 
-            if (trayIcon != null)
-            {
-                trayIcon.Text = "shirSEARCH: Scanning whole page...";
-            }
-
-            LogToFile("Starting whole-page scan via " + provider + "...");
+            LogToFile("Starting whole-page scan (" + keys.Count + " key(s) configured)...");
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -476,12 +502,110 @@ namespace shirSEARCH
                     }
                     screenBmp.Dispose();
 
-                    LogToFile("Full screen captured: " + imageBytes.Length + " bytes. Querying " + provider + "...");
-
                     string base64Image = Convert.ToBase64String(imageBytes);
-                    string result = CallVisionProvider(provider, base64Image);
-                    LogToFile(provider + " response: " + result.Substring(0, Math.Min(120, result.Length)));
+                    LogToFile("Full screen captured: " + imageBytes.Length + " bytes.");
 
+                    // Build rotation order: non-cooled keys first starting at currentKeyIndex,
+                    // then cooled keys sorted by earliest expiry so we can always switch back and forth.
+                    List<int> order = new List<int>();
+                    List<int> cooled = new List<int>();
+                    DateTime now = DateTime.UtcNow;
+                    int startIdx;
+                    lock (keyLock)
+                    {
+                        startIdx = currentKeyIndex % keys.Count;
+                        for (int offset = 0; offset < keys.Count; offset++)
+                        {
+                            int idx = (startIdx + offset) % keys.Count;
+                            DateTime until;
+                            if (keyCooldowns.TryGetValue(keys[idx], out until) && until > now)
+                            {
+                                cooled.Add(idx);
+                            }
+                            else
+                            {
+                                order.Add(idx);
+                            }
+                        }
+                    }
+                    if (order.Count == 0)
+                    {
+                        // All keys are on cooldown; try the soonest-expiring one first anyway
+                        cooled.Sort(delegate(int a, int b)
+                        {
+                            DateTime ua, ub;
+                            lock (keyLock)
+                            {
+                                keyCooldowns.TryGetValue(keys[a], out ua);
+                                keyCooldowns.TryGetValue(keys[b], out ub);
+                            }
+                            return ua.CompareTo(ub);
+                        });
+                        order.AddRange(cooled);
+                    }
+
+                    string result = null;
+                    string succeededProvider = startProvider;
+                    int succeededIndex = startIdx;
+                    Exception lastEx = null;
+
+                    foreach (int idx in order)
+                    {
+                        string key = keys[idx];
+                        string prov = GetProviderForKey(key);
+                        try
+                        {
+                            if (idx != startIdx)
+                            {
+                                LogToFile("Rotating to key #" + (idx + 1) + "/" + keys.Count + " (" + prov + ")...");
+                            }
+                            result = CallVisionProvider(prov, key, base64Image);
+                            succeededProvider = prov;
+                            succeededIndex = idx;
+                            lock (keyLock)
+                            {
+                                keyCooldowns.Remove(key);
+                                currentKeyIndex = idx;
+                            }
+                            break;
+                        }
+                        catch (Exception keyEx)
+                        {
+                            lastEx = keyEx;
+                            string lower = keyEx.Message.ToLower();
+                            int cooldownSecs = 0;
+                            if (lower.Contains("429") || lower.Contains("rate limit") || lower.Contains("rate_limit") ||
+                                lower.Contains("quota") || lower.Contains("resource_exhausted") || lower.Contains("too many requests"))
+                            {
+                                cooldownSecs = 65;
+                            }
+                            else if (lower.Contains("401") || lower.Contains("403") || lower.Contains("invalid_api_key") || lower.Contains("incorrect api key"))
+                            {
+                                cooldownSecs = 300;
+                            }
+                            else if (lower.Contains("503") || lower.Contains("502") || lower.Contains("500") || lower.Contains("unavailable"))
+                            {
+                                cooldownSecs = 45;
+                            }
+
+                            if (cooldownSecs > 0)
+                            {
+                                lock (keyLock)
+                                {
+                                    keyCooldowns[key] = DateTime.UtcNow.AddSeconds(cooldownSecs);
+                                }
+                            }
+                            LogToFile("Key #" + (idx + 1) + " (" + prov + ") failed (cooldown=" + cooldownSecs + "s): " + keyEx.Message);
+                        }
+                    }
+
+                    if (result == null)
+                    {
+                        string prefix = keys.Count > 1 ? "All " + keys.Count + " keys failed. Last: " : "";
+                        throw new Exception(prefix + (lastEx != null ? lastEx.Message : "Unknown error"));
+                    }
+
+                    LogToFile(succeededProvider + " [key #" + (succeededIndex + 1) + "] response: " + result.Substring(0, Math.Min(120, result.Length)));
                     this.BeginInvoke(new Action<string>(ProcessResultSilently), result);
                 }
                 catch (Exception ex)
@@ -526,7 +650,7 @@ namespace shirSEARCH
                    "REASON: [1-2 sentences explaining why this option is correct].";
         }
 
-        private string CallVisionProvider(string provider, string base64Image)
+        private string CallVisionProvider(string provider, string apiKey, string base64Image)
         {
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
             string model = GetResolvedModel(provider);
@@ -535,7 +659,7 @@ namespace shirSEARCH
 
             if (provider == "Google Gemini")
             {
-                string url = baseUrl.TrimEnd('/') + "/models/" + model + ":generateContent?key=" + currentApiKey;
+                string url = baseUrl.TrimEnd('/') + "/models/" + model + ":generateContent?key=" + apiKey;
                 string body = "{\"contents\":[{\"parts\":[" +
                               "{\"text\":\"" + EscapeJson(promptText) + "\"}," +
                               "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":\"" + base64Image + "\"}}" +
@@ -551,7 +675,7 @@ namespace shirSEARCH
                               "{\"type\":\"text\",\"text\":\"" + EscapeJson(promptText) + "\"}" +
                               "]}]}";
                 WebHeaderCollection headers = new WebHeaderCollection();
-                headers.Add("x-api-key", currentApiKey);
+                headers.Add("x-api-key", apiKey);
                 headers.Add("anthropic-version", "2023-06-01");
                 string resp = PostJson(baseUrl, body, headers);
                 Match m = Regex.Match(resp, "\"text\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
@@ -565,9 +689,9 @@ namespace shirSEARCH
                               "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," + base64Image + "\"}}" +
                               "]}]}";
                 WebHeaderCollection headers = new WebHeaderCollection();
-                if (!string.IsNullOrEmpty(currentApiKey))
+                if (!string.IsNullOrEmpty(apiKey))
                 {
-                    headers.Add("Authorization", "Bearer " + currentApiKey);
+                    headers.Add("Authorization", "Bearer " + apiKey);
                 }
                 if (provider == "OpenRouter")
                 {
