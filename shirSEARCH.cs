@@ -487,14 +487,24 @@ namespace shirSEARCH
                 catch (Exception ex)
                 {
                     LogToFile("Error during scan/solve: " + ex.ToString());
+                    string shortTitle;
+                    string hoverText;
+                    string detailText;
+                    FormatFriendlyError(ex, out shortTitle, out hoverText, out detailText);
                     this.BeginInvoke(new Action(delegate
                     {
                         isProcessing = false;
-                        this.Text = "✖ [ERROR] Check shirSEARCH.log";
+                        lastAnswer = "!";
+                        lastReason = detailText;
+                        lastScanTime = DateTime.Now.ToString("HH:mm:ss");
+                        this.Text = shortTitle;
                         UpdateBadgeIcon("X");
                         if (trayIcon != null)
                         {
-                            trayIcon.Text = "shirSEARCH Error. Right-click tray -> Settings.";
+                            SetTrayTextSafe(hoverText);
+                            trayIcon.BalloonTipTitle = "shirSEARCH Error";
+                            trayIcon.BalloonTipText = detailText.Length > 180 ? detailText.Substring(0, 177) + "..." : detailText;
+                            trayIcon.ShowBalloonTip(4000);
                         }
                     }));
                 }
@@ -658,7 +668,7 @@ namespace shirSEARCH
             lastScanTime = DateTime.Now.ToString("HH:mm:ss");
             if (trayIcon != null)
             {
-                trayIcon.Text = "shirSEARCH: [" + letter + "] - " + cleanReason;
+                SetTrayTextSafe("shirSEARCH: [" + letter + "] - " + cleanReason);
                 trayIcon.BalloonTipTitle = "shirSEARCH: Answer " + letter;
                 trayIcon.BalloonTipText = explanation.Length > 90 ? explanation.Substring(0, 87) + "..." : explanation;
                 trayIcon.ShowBalloonTip(3000);
@@ -667,6 +677,75 @@ namespace shirSEARCH
             try { SystemSounds.Exclamation.Play(); } catch { }
 
             LogToFile("Solution successfully updated on Taskbar: " + letter);
+        }
+
+        private void SetTrayTextSafe(string text)
+        {
+            if (trayIcon == null) return;
+            if (string.IsNullOrEmpty(text)) { trayIcon.Text = "shirSEARCH"; return; }
+            trayIcon.Text = text.Length > 63 ? text.Substring(0, 60) + "..." : text;
+        }
+
+        private static void FormatFriendlyError(Exception ex, out string taskbarTitle, out string hoverText, out string detailText)
+        {
+            string raw = ex != null ? ex.Message : "Unknown error";
+            string lower = raw.ToLower();
+
+            // Extract JSON "message" field if present
+            string extracted = "";
+            Match mm = Regex.Match(raw, "\"message\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+            if (mm.Success)
+            {
+                extracted = UnescapeJson(mm.Groups[1].Value).Replace("\r", " ").Replace("\n", " ").Trim();
+            }
+
+            if (lower.Contains("429") || lower.Contains("rate limit") || lower.Contains("rate_limit") ||
+                lower.Contains("quota") || lower.Contains("resource_exhausted") || lower.Contains("too many requests"))
+            {
+                taskbarTitle = "⚠ [LIMIT REACHED] API quota/rate limit — wait ~60s";
+                hoverText = "shirSEARCH: API limit reached (429). Wait ~60s.";
+                detailText = string.IsNullOrEmpty(extracted) ? "API rate limit / quota reached (HTTP 429). Wait ~60 seconds or switch API key." : extracted;
+            }
+            else if (lower.Contains("401") || lower.Contains("403") || lower.Contains("invalid_api_key") ||
+                     lower.Contains("incorrect api key") || lower.Contains("unauthorized") || lower.Contains("api key not valid"))
+            {
+                taskbarTitle = "✖ [INVALID KEY] Check API key in Settings";
+                hoverText = "shirSEARCH: Invalid/expired API key (401/403).";
+                detailText = string.IsNullOrEmpty(extracted) ? "Invalid or unauthorized API key. Open Settings to update it." : extracted;
+            }
+            else if (lower.Contains("404") || lower.Contains("model_not_found") || lower.Contains("no longer available") || lower.Contains("does not exist"))
+            {
+                taskbarTitle = "✖ [MODEL ERROR] Clear Model override in Settings";
+                hoverText = "shirSEARCH: Model not found / deprecated (404).";
+                detailText = string.IsNullOrEmpty(extracted) ? "Selected model is unavailable (HTTP 404). Clear Model override in Settings." : extracted;
+            }
+            else if (lower.Contains("503") || lower.Contains("502") || lower.Contains("500") || lower.Contains("unavailable") || lower.Contains("overloaded"))
+            {
+                taskbarTitle = "✖ [PROVIDER DOWN] Temporarily unavailable (503)";
+                hoverText = "shirSEARCH: Provider down (503). Retry or switch.";
+                detailText = string.IsNullOrEmpty(extracted) ? "AI provider is temporarily unavailable (503). Retry shortly or switch provider." : extracted;
+            }
+            else if (lower.Contains("timed out") || lower.Contains("timeout"))
+            {
+                taskbarTitle = "✖ [TIMEOUT] Request timed out — retry";
+                hoverText = "shirSEARCH: Request timed out. Retry scan.";
+                detailText = "Request timed out after 30 seconds. Check connection and try again.";
+            }
+            else if (lower.Contains("could not be resolved") || lower.Contains("unable to connect") || lower.Contains("no such host"))
+            {
+                taskbarTitle = "✖ [NO INTERNET] Check network connection";
+                hoverText = "shirSEARCH: Network/DNS error. Check internet.";
+                detailText = "Could not reach AI provider. Check your internet connection.";
+            }
+            else
+            {
+                string clean = string.IsNullOrEmpty(extracted) ? raw : extracted;
+                clean = clean.Replace("\r", " ").Replace("\n", " ").Trim();
+                if (clean.Length > 55) clean = clean.Substring(0, 52) + "...";
+                taskbarTitle = "✖ [ERROR] " + clean;
+                hoverText = "shirSEARCH Error: " + clean;
+                detailText = string.IsNullOrEmpty(extracted) ? raw : extracted;
+            }
         }
 
         private Color GetColorForLetter(string letter)

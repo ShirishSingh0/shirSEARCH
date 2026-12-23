@@ -1082,13 +1082,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     case .success(let responseText):
                         self.handleSolveSuccess(responseText)
                     case .failure(let error):
-                        self.logToFile("\(provider.rawValue) error: \(error.localizedDescription)")
-                        self.updateStatusText("✗", toolTip: "\(provider.rawValue) error: \(error.localizedDescription)")
+                        let friendly = self.formatFriendlyError(error.localizedDescription)
+                        self.lastAnswer = "!"
+                        self.lastReason = friendly.detail
+                        self.logToFile("\(provider.rawValue) error: \(friendly.detail)")
+                        self.updateStatusText(friendly.badge, toolTip: "\(provider.rawValue): \(friendly.detail)")
                     }
                     self.refreshAllUI()
                 }
             }
         }
+    }
+
+    func formatFriendlyError(_ raw: String) -> (badge: String, detail: String) {
+        let lower = raw.lowercased()
+        var extracted = raw
+        if let regex = try? NSRegularExpression(pattern: #""message"\s*:\s*"((?:\\.|[^"])*)""#, options: []),
+           let match = regex.firstMatch(in: raw, options: [], range: NSRange(location: 0, length: raw.utf16.count)),
+           let r = Range(match.range(at: 1), in: raw) {
+            extracted = String(raw[r])
+        }
+        if lower.contains("429") || lower.contains("rate limit") || lower.contains("rate_limit") ||
+           lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("too many requests") {
+            return ("⚠ 429", "API limit reached (429) — wait ~60s or switch key. \(extracted)")
+        } else if lower.contains("401") || lower.contains("403") || lower.contains("invalid_api_key") || lower.contains("incorrect api key") || lower.contains("unauthorized") {
+            return ("⚠ KEY", "Invalid/expired API key (401/403). Update in Providers. \(extracted)")
+        } else if lower.contains("404") || lower.contains("model_not_found") || lower.contains("no longer available") || lower.contains("does not exist") {
+            return ("⚠ 404", "Model unavailable (404). Clear Model override. \(extracted)")
+        } else if lower.contains("503") || lower.contains("502") || lower.contains("500") || lower.contains("unavailable") || lower.contains("overloaded") {
+            return ("⚠ 503", "Provider temporarily down (503). Retry or switch. \(extracted)")
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            return ("⚠ TIME", "Request timed out — check internet and retry.")
+        } else if lower.contains("offline") || lower.contains("cannot find host") || lower.contains("internet") {
+            return ("⚠ NET", "No internet / DNS error.")
+        }
+        return ("✗ ERR", extracted)
     }
 
     func hasScreenRecordingPermission() -> Bool {
